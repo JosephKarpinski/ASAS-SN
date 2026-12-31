@@ -1,42 +1,47 @@
 #!/usr/bin/env python3
-"""Find, summarise and download Roman L2 files from a repeated-scan release.
+"""roman_scan_release.py -- first steps with Roman WFI data on MAST: what is new, which programs are worth using,
+and a local copy of their file lists.
 
-The older roman_fetch_match_v3.py handles one exposure per filter per detector.
-A scan release is different: a mosaic of ~96 pointings, repeated many times, in
-several filters.  This script (it does not change the old ones) does four jobs.
+Steps (each one a single command; run them in a notebook with %run, or in a terminal with python):
 
-1. FIND which programs have new data (you need the program number):
-     %run roman_scan_release.py --since 2026-12-24 --until 2026-12-28
-   This lists every program with imaging exposures in those dates (darks are skipped),
-   with its title, filters, number of files and times.  Older alternative, by number:
-     %run roman_scan_release.py --probe 1050 1200
+1. WHAT IS NEW?  List every program with imaging exposures in a date window, and mark the ones worth using:
+     %run roman_scan_release.py --since 2026-12-24 --until 2026-12-28 --table roman_programs.csv
+   Long windows are asked in pieces (--chunk-days 5), so you see progress and a failed piece is retried.
+   For each program you get files, pointings per filter, first/last time, sky position, title, and
+   "use" or "skip: reason" (engineering programs, spectroscopy, calibration, fewer than 3 filters, very few
+   pointings).  The reasons are a rule of thumb: add --include 1091 to keep a program anyway.
+   Add --imaging-only to hide the programs marked skip.  --table keeps a running CSV of everything you have
+   scanned (with a "new" column for programs you had not seen before), so each later scan is short.
 
-2. SUMMARISE one program: columns, filters, and every scan with times and sky extent:
-     %run roman_scan_release.py --program 1234
+2. SAVE THE FILE LISTS of the programs you want, once, so later steps run offline:
+     %run roman_scan_release.py --program 1089 1084 --save-footprints
+   Writes roman_<program>_footprints.csv (file name, filter, detector, RA/Dec, exposure time, sky polygon).
+   Grism, prism and dark exposures are left out.  Run it again with --refresh when the program has new data.
 
-3. PICK one scan (or all) near a position and write a manifest, no download:
-     %run roman_scan_release.py --program 1234 --at 150.1 2.2 --radius 0.15 --scan 1 --manifest scan1.json --list
+3. LOOK AT ONE PROGRAM: columns, filters and every scan with times and sky extent:
+     %run roman_scan_release.py --program 1089
 
-4. DOWNLOAD the same set (drop --list; the same command otherwise):
-     %run roman_scan_release.py --program 1234 --at 150.1 2.2 --radius 0.15 --scan 1 --manifest scan1.json
+4. PICK FILES near a position and write a manifest (no download), then download:
+     %run roman_scan_release.py --program 1089 --at 314.3 44.0 --radius 0.15 --scan 1 --manifest scan1.json --list
+     %run roman_scan_release.py --program 1089 --at 314.3 44.0 --radius 0.15 --scan 1 --manifest scan1.json
 
-Then make the picture exactly as before, e.g.
-     %run roman_color_files_v17.py --manifest scan1.json --folder roman_data --red F158 --green F129 --blue F087 --bin 6 --out scan1.png
+Older alternative for finding programs by number:  %run roman_scan_release.py --probe 1050 1200
 
-How scans are found: per filter, exposures are put in time order and a new scan
-starts when the gap to the previous exposure is longer than --gap-min (default 30).
-If MAST gives no usable time column, the visit number in the file name is used.
-Use --scan 1 for the first scan, --scan 2 for the next, --scan all for everything.
+How scans are found: per filter, exposures are put in time order and a new scan starts when the gap to the previous
+exposure is longer than --gap-min (default 30).  Use --scan 1 for the first scan, --scan all for everything.
+Each file is about 200 MB.  Always choose a small area (--at/--radius) and look at the --list output first.
+The script refuses more than --max-files (default 150) unless you add --yes.
 
-Each file is about 200 MB.  A scan has ~96 x 18 files per filter, so ALWAYS choose
-a small area (--at/--radius) and look at the --list output first.  The script
-refuses more than --max-files (default 150) unless you add --yes.
+What comes after these steps (not in this file): match the saved file lists to a target catalogue, download only the
+files each target needs, mask bad pixels and combine the filters into a colour picture, and keep one summary row per
+target.  See the description of the steps that goes with this file.
 """
 import argparse
 import json
 import re
 import sys
 import time
+from datetime import date, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -44,6 +49,11 @@ import pandas as pd
 
 MB_PER_FILE = 200.0
 IMAGING_BANDS = ["F062", "F087", "F106", "F129", "F146", "F158", "F184", "F213"]
+KEEP_COLUMNS = ["fileSetName", "optical_element", "detector", "ra", "dec", "exposure_time",
+                "exposure_start_time", "s_region", "program"]          # what the footprint files keep
+# words in a program title that usually mean calibration, engineering or spectroscopy rather than imaging science
+SKIP_WORDS = ("grism", "prism", "dark", "thermal", "alignment", "straylight", "stray light", "maintenance",
+              "kinematic", "cooldown", "monitor", "trending", "tracker")
 TIME_NAMES = ["exposure_start_time", "date_obs", "visit_start_time", "exposure_start", "start_time", "t_min",
               "obs_date", "date", "datetime", "t_exptime_start"]
 
@@ -107,44 +117,143 @@ def probe(missions, lo, hi):
     return found
 
 
-def recent(missions, since, until, bands=None, product_type="l2"):
-    """Programs with imaging exposures between two dates (darks are skipped)."""
+def date_windows(since, until, days):
+    """Split since..until (YYYY-MM-DD, inclusive) into pieces of at most `days` days."""
+    d0 = date.fromisoformat(since)
+    d1 = date.fromisoformat(until)
+    out = []
+    while d0 <= d1:
+        e = min(d0 + timedelta(days=max(1, int(days)) - 1), d1)
+        out.append((d0.isoformat(), e.isoformat()))
+        d0 = e + timedelta(days=1)
+    return out
+
+
+def query_piece(missions, band, start, end, product_type, tries=3):
+    """One band, one date piece, with retries (MAST sometimes drops a long query)."""
+    window = f"{start} 00:00:00..{end} 23:59:59"
+    for k in range(1, tries + 1):
+        try:
+            return query_all(missions, exposure_start_time=window, optical_element=band,
+                             product_type=product_type)
+        except Exception as e:
+            print(f"  {band} {start}..{end}: attempt {k} of {tries} failed ({type(e).__name__}: {e})")
+            time.sleep(3 * k)
+    print(f"  {band} {start}..{end}: given up; this piece is missing from the list")
+    return pd.DataFrame()
+
+
+def judge(category, title, n_bands, n_pointings, min_bands=3, min_pointings=10):
+    """('use', '') or ('skip', reason): a rule of thumb for imaging science programs."""
+    t = str(title).lower()
+    if str(category).strip().upper() == "ENG":
+        return "skip", "engineering program"
+    for w in SKIP_WORDS:
+        if w in t:
+            return "skip", f"title mentions '{w}'"
+    if n_bands < min_bands:
+        return "skip", f"only {n_bands} filter(s)"
+    if n_pointings < min_pointings:
+        return "skip", f"only {n_pointings} pointings"
+    return "use", ""
+
+
+def update_table(path, rows, window):
+    """Merge this scan into the running CSV (one row per program and date window); mark programs seen for the first time."""
+    path = Path(path)
+    old = pd.read_csv(path) if path.exists() else pd.DataFrame()
+    seen = set(old["program"].astype(int)) if len(old) else set()
+    new = pd.DataFrame(rows)
+    new["window"] = window
+    new["new"] = [p not in seen for p in new["program"]]
+    if len(old):
+        old = old[old["window"] != window]
+        new = pd.concat([old.drop(columns=["new"], errors="ignore").assign(new=False), new], ignore_index=True)
+    new.sort_values(["program", "window"]).to_csv(path, index=False)
+    stamp(f"program table: {path} ({len(new)} rows; {int(new['new'].sum())} new this scan)")
+
+
+def recent(missions, since, until, bands=None, product_type="l2", chunk_days=5, table=None,
+           imaging_only=False, include=(), min_bands=3, min_pointings=10):
+    """Programs with imaging exposures between two dates (darks are skipped), each marked use / skip."""
     until = until or time.strftime("%Y-%m-%d", time.gmtime())
-    window = f"{since} 00:00:00..{until} 23:59:59"
+    pieces = date_windows(since, until, chunk_days)
     frames = []
     for band in (bands or IMAGING_BANDS):
-        stamp(f"{band}: exposures starting {window} ...")
-        try:
-            df = query_all(missions, exposure_start_time=window, optical_element=band,
-                           product_type=product_type)
-        except Exception as e:
-            print(f"  {band}: query failed ({type(e).__name__}: {e})")
-            continue
-        stamp(f"{band}: {len(df)} files")
-        if len(df):
-            frames.append(df)
+        got = 0
+        for start, end in pieces:
+            stamp(f"{band}: exposures {start} .. {end} ...")
+            df = query_piece(missions, band, start, end, product_type)
+            got += len(df)
+            if len(df):
+                frames.append(df)
+        stamp(f"{band}: {got} files in {len(pieces)} piece(s)")
     if not frames:
         print("No imaging files found in that window (try a wider --since/--until).")
         return pd.DataFrame()
-    df = pd.concat(frames, ignore_index=True)
+    df = pd.concat(frames, ignore_index=True).drop_duplicates("fileSetName").reset_index(drop=True)
     ann = annotate(df)
+    if ann.empty:
+        print("MAST returned files, but none had the usual Roman file-name pattern, e.g. "
+              f"{df.fileSetName.head(3).tolist()}")
+        return ann
     title = next((c for c in df.columns if "title" in c.lower()), None)
     cat = next((c for c in df.columns if c.lower() in ("program_category", "category")), None)
-    print(f"\nColumns: {', '.join(df.columns[:30])}")
-    print(f"\n{'program':>8} {'files':>6} {'pointings':>9} {'bands':22} {'first':19} {'last':19} "
-          f"{'RA':>8} {'Dec':>8}  title")
+    rows = []
     for prog, g in ann.groupby("program"):
         a = ann.loc[g.index]
-        first = a.when.min().strftime("%Y-%m-%d %H:%M") if a.when.notna().any() else ""
-        last = a.when.max().strftime("%Y-%m-%d %H:%M") if a.when.notna().any() else ""
-        t = ""
-        if title:
-            t = str(df.loc[g.index, title].iloc[0]) if g.index[0] in df.index else ""
+        per_band = g.groupby("band").pointing.nunique()
+        t = str(df.loc[g.index, title].iloc[0]) if title and g.index[0] in df.index else ""
         c = str(df.loc[g.index, cat].iloc[0]) if cat and g.index[0] in df.index else ""
-        print(f"{prog:>8} {len(g):>6} {g.pointing.nunique():>9} {','.join(sorted(g.band.unique())):22} "
-              f"{first:19} {last:19} {g.ra.median():8.3f} {g.dec.median():8.3f}  {c} {t}")
-    print("\nNext: %run roman_scan_release.py --program N --since SINCE --until UNTIL")
+        verdict, why = judge(c, t, len(per_band), g.pointing.nunique(), min_bands, min_pointings)
+        if int(prog) in include:
+            verdict, why = "use", "you asked for it (--include)"
+        rows.append(dict(program=int(prog), files=len(g), pointings=g.pointing.nunique(), n_bands=len(per_band),
+                         bands_pointings=" ".join(f"{b}:{n}" for b, n in per_band.items()),
+                         first=a.when.min().strftime("%Y-%m-%d %H:%M") if a.when.notna().any() else "",
+                         last=a.when.max().strftime("%Y-%m-%d %H:%M") if a.when.notna().any() else "",
+                         ra=round(float(g.ra.median()), 3), dec=round(float(g.dec.median()), 3),
+                         category=c, title=t, keep=verdict, reason=why))
+    print(f"\n{'program':>8} {'files':>6} {'point.':>6}  {'use?':4}  {'pointings per filter':52} {'first':16} {'last':16} "
+          f"{'RA':>8} {'Dec':>8}  title")
+    for r in rows:
+        if imaging_only and r["keep"] != "use":
+            continue
+        print(f"{r['program']:>8} {r['files']:>6} {r['pointings']:>6}  {r['keep']:4}  {r['bands_pointings']:52} "
+              f"{r['first']:16} {r['last']:16} {r['ra']:8.3f} {r['dec']:8.3f}  {r['category']} {r['title']}"
+              + (f"   [{r['reason']}]" if r["keep"] != "use" else ""))
+    use = [r["program"] for r in rows if r["keep"] == "use"]
+    print(f"\n{len(use)} of {len(rows)} programs look useful for imaging: {use}")
+    if table:
+        update_table(table, rows, f"{since}..{until}")
+    if use:
+        print(f"Next: %run roman_scan_release.py --program {' '.join(str(p) for p in use)} --save-footprints")
+    ann.attrs["programs"] = rows
     return ann
+
+
+def save_footprints(missions, programs, refresh=False):
+    """roman_<program>_footprints.csv for each program: every imaging L2 file, with position, filter and sky polygon."""
+    out = []
+    for p in programs:
+        path = Path(f"roman_{p}_footprints.csv")
+        if path.exists() and not refresh:
+            stamp(f"{path} is already here ({len(pd.read_csv(path))} files); add --refresh to ask MAST again")
+            out.append(path)
+            continue
+        stamp(f"program {p}: asking MAST for all L2 files ...")
+        raw = query_all(missions, program=p, product_type="l2")
+        if raw.empty:
+            print(f"  program {p}: MAST lists no L2 files")
+            continue
+        df = raw[[c for c in KEEP_COLUMNS if c in raw.columns]].copy()
+        n_all = len(df)
+        df = df[df["optical_element"].astype(str).str.match(r"^F\d{3}$")]      # imaging only: no GRISM / PRISM / DARK
+        df.to_csv(path, index=False)
+        stamp(f"program {p}: {len(df)} imaging files saved to {path}"
+              + (f" ({n_all - len(df)} grism/prism/dark files left out)" if n_all > len(df) else ""))
+        out.append(path)
+    return out
 
 
 # ---------------------------------------------------------------- structure
@@ -179,6 +288,8 @@ def annotate(df, gap_min=30.0):
     df["det"] = [p[2] for p in parts]
     df["band"] = [p[3] for p in parts]
     df = df[df.visit.notna()].copy()
+    if df.empty:
+        return df
     df["pointing"] = df.visit + "_" + df.expo.astype(int).astype(str).str.zfill(4)
     col, ts = time_column(df)
     df["when"] = ts.loc[df.index] if ts is not None else pd.NaT
@@ -266,14 +377,23 @@ def download(missions, names, folder):
 # -------------------------------------------------------------------- driver
 def run(program=None, probe_range=None, at=None, radius=0.15, scan="1", bands=None,
         detectors=None, gap_min=30.0, folder="roman_data", manifest=None, ref="F158",
-        list_only=False, max_files=150, yes=False, product_type="l2", since=None, until=None):
+        list_only=False, max_files=150, yes=False, product_type="l2", since=None, until=None,
+        chunk_days=5, table=None, imaging_only=False, include=(), min_bands=3, min_pointings=10,
+        save_fp=False, refresh=False, programs=None):
     """Notebook-friendly entry point; main() just parses the command line into this."""
     missions = get_missions()
     if probe_range:
         return probe(missions, *probe_range)
+    if save_fp:
+        progs = list(programs or ([program] if program else []))
+        if not progs:
+            raise SystemExit("--save-footprints needs --program N (one or more program numbers).")
+        return save_footprints(missions, progs, refresh)
     if program is None:
         if since:
-            return recent(missions, since, until, [b.upper() for b in bands] if bands else None)
+            return recent(missions, since, until, [b.upper() for b in bands] if bands else None,
+                          chunk_days=chunk_days, table=table, imaging_only=imaging_only,
+                          include=set(include or ()), min_bands=min_bands, min_pointings=min_pointings)
         raise SystemExit("Give --program N, or --since DATE to list new programs, "
                          "or --probe LO HI.")
     crit = {}
@@ -319,7 +439,7 @@ def main(argv=None):
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--probe", type=int, nargs=2, metavar=("LO", "HI"),
                     help="list which program numbers LO..HI have L2 data")
-    ap.add_argument("--program", type=int)
+    ap.add_argument("--program", type=int, nargs="+", help="program number(s); several only with --save-footprints")
     ap.add_argument("--since", help="start date YYYY-MM-DD (exposure start, UTC)")
     ap.add_argument("--until", help="end date YYYY-MM-DD (default: today)")
     ap.add_argument("--at", type=float, nargs=2, metavar=("RA", "DEC"))
@@ -335,12 +455,23 @@ def main(argv=None):
     ap.add_argument("--list", action="store_true", help="show the selection, download nothing")
     ap.add_argument("--max-files", type=int, default=150)
     ap.add_argument("--yes", action="store_true")
+    ap.add_argument("--chunk-days", type=int, default=5, help="ask MAST for this many days at a time (default 5)")
+    ap.add_argument("--table", help="running CSV of the programs you have scanned, e.g. roman_programs.csv")
+    ap.add_argument("--imaging-only", action="store_true", help="hide the programs marked skip")
+    ap.add_argument("--include", type=int, nargs="+", default=[], help="program numbers to mark use whatever the rules say")
+    ap.add_argument("--min-bands", type=int, default=3, help="a program needs this many filters to be marked use")
+    ap.add_argument("--min-pointings", type=int, default=10, help="and this many pointings")
+    ap.add_argument("--save-footprints", action="store_true", help="write roman_<program>_footprints.csv for --program")
+    ap.add_argument("--refresh", action="store_true", help="with --save-footprints: ask MAST again even if the file exists")
     # parse_known_args: harmless under %run in Jupyter, never exits on stray kernel arguments
     a, _ = ap.parse_known_args(argv if argv is not None else sys.argv[1:])
-    return run(program=a.program, probe_range=a.probe, at=a.at, radius=a.radius, scan=a.scan,
+    progs = a.program
+    return run(program=(progs[0] if progs else None), probe_range=a.probe, at=a.at, radius=a.radius, scan=a.scan,
                bands=a.bands, detectors=a.detectors, gap_min=a.gap_min, folder=a.folder,
                manifest=a.manifest, ref=a.ref, list_only=a.list, max_files=a.max_files, yes=a.yes,
-               since=a.since, until=a.until)
+               since=a.since, until=a.until, chunk_days=a.chunk_days, table=a.table, imaging_only=a.imaging_only,
+               include=a.include, min_bands=a.min_bands, min_pointings=a.min_pointings,
+               save_fp=a.save_footprints, refresh=a.refresh, programs=progs)
 
 
 if __name__ == "__main__":
